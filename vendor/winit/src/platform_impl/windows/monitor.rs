@@ -76,8 +76,38 @@ impl VideoModeHandle {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd, Ord)]
-pub struct MonitorHandle(HMONITOR);
+#[derive(Debug, Clone)]
+pub struct MonitorHandle {
+    hmonitor: HMONITOR,
+    size_snapshot: Option<PhysicalSize<u32>>,
+}
+
+// A size snapshot does not change the identity of the monitor.
+impl PartialEq for MonitorHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.hmonitor == other.hmonitor
+    }
+}
+
+impl Eq for MonitorHandle {}
+
+impl PartialOrd for MonitorHandle {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for MonitorHandle {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.hmonitor.cmp(&other.hmonitor)
+    }
+}
+
+impl Hash for MonitorHandle {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.hmonitor.hash(state);
+    }
+}
 
 // Send is not implemented for HMONITOR, we have to wrap it and implement it manually.
 // For more info see:
@@ -154,12 +184,20 @@ pub(crate) fn get_monitor_info(hmonitor: HMONITOR) -> Result<MONITORINFOEXW, io:
 
 impl MonitorHandle {
     pub(crate) fn new(hmonitor: HMONITOR) -> Self {
-        MonitorHandle(hmonitor)
+        Self { hmonitor, size_snapshot: None }
+    }
+
+    /// Capture the size while validating the current monitor. A display change can
+    /// invalidate the handle before the caller reads its size.
+    pub(crate) fn with_size_snapshot(mut self) -> Option<Self> {
+        let rect = get_monitor_info(self.hmonitor).ok()?.monitorInfo.rcMonitor;
+        self.size_snapshot = Some(monitor_size(rect));
+        Some(self)
     }
 
     #[inline]
     pub fn name(&self) -> Option<String> {
-        let monitor_info = get_monitor_info(self.0).unwrap();
+        let monitor_info = get_monitor_info(self.hmonitor).unwrap();
         Some(decode_wide(&monitor_info.szDevice).to_string_lossy().to_string())
     }
 
@@ -170,21 +208,19 @@ impl MonitorHandle {
 
     #[inline]
     pub fn hmonitor(&self) -> HMONITOR {
-        self.0
+        self.hmonitor
     }
 
     #[inline]
     pub fn size(&self) -> PhysicalSize<u32> {
-        let rc_monitor = get_monitor_info(self.0).unwrap().monitorInfo.rcMonitor;
-        PhysicalSize {
-            width: (rc_monitor.right - rc_monitor.left) as u32,
-            height: (rc_monitor.bottom - rc_monitor.top) as u32,
-        }
+        self.size_snapshot.unwrap_or_else(|| {
+            monitor_size(get_monitor_info(self.hmonitor).unwrap().monitorInfo.rcMonitor)
+        })
     }
 
     #[inline]
     pub fn refresh_rate_millihertz(&self) -> Option<u32> {
-        let monitor_info = get_monitor_info(self.0).ok()?;
+        let monitor_info = get_monitor_info(self.hmonitor).ok()?;
         let device_name = monitor_info.szDevice.as_ptr();
         unsafe {
             let mut mode: DEVMODEW = mem::zeroed();
@@ -201,7 +237,7 @@ impl MonitorHandle {
 
     #[inline]
     pub fn position(&self) -> PhysicalPosition<i32> {
-        get_monitor_info(self.0)
+        get_monitor_info(self.hmonitor)
             .map(|info| {
                 let rc_monitor = info.monitorInfo.rcMonitor;
                 PhysicalPosition { x: rc_monitor.left, y: rc_monitor.top }
@@ -211,7 +247,7 @@ impl MonitorHandle {
 
     #[inline]
     pub fn scale_factor(&self) -> f64 {
-        dpi_to_scale_factor(get_monitor_dpi(self.0).unwrap_or(96))
+        dpi_to_scale_factor(get_monitor_dpi(self.hmonitor).unwrap_or(96))
     }
 
     #[inline]
@@ -222,7 +258,7 @@ impl MonitorHandle {
         let mut modes = BTreeSet::<RootVideoModeHandle>::new();
         let mod_map = |mode: RootVideoModeHandle| mode.video_mode;
 
-        let monitor_info = match get_monitor_info(self.0) {
+        let monitor_info = match get_monitor_info(self.hmonitor) {
             Ok(monitor_info) => monitor_info,
             Err(error) => {
                 tracing::warn!("Error from get_monitor_info: {error}");
@@ -259,5 +295,27 @@ impl MonitorHandle {
         }
 
         modes.into_iter().map(mod_map)
+    }
+}
+
+fn monitor_size(rect: RECT) -> PhysicalSize<u32> {
+    PhysicalSize::new((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_monitor_snapshot_rejects_an_invalid_handle() {
+        assert!(MonitorHandle::new(0).with_size_snapshot().is_none());
+    }
+
+    #[test]
+    fn current_monitor_size_survives_an_invalidated_handle() {
+        let size = PhysicalSize::new(2560, 1440);
+        let monitor = MonitorHandle { hmonitor: 0, size_snapshot: Some(size) };
+        assert_eq!(monitor.size(), size);
+        assert_eq!(monitor, MonitorHandle::new(0));
     }
 }

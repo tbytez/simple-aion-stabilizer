@@ -880,7 +880,7 @@ impl Window {
 
     #[inline]
     pub fn current_monitor(&self) -> Option<MonitorHandle> {
-        Some(monitor::current_monitor(self.hwnd()))
+        monitor::current_monitor(self.hwnd()).with_size_snapshot()
     }
 
     #[inline]

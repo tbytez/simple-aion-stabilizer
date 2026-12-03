@@ -1,4 +1,5 @@
 use super::wide;
+use crate::START_TRAY_ARG;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
@@ -127,7 +128,7 @@ impl StartupTask {
 
             let action: IExecAction = definition.Actions()?.Create(TASK_ACTION_EXEC)?.cast()?;
             action.SetPath(exe)?;
-            action.SetArguments(&BSTR::from("--tray"))?;
+            action.SetArguments(&BSTR::from(START_TRAY_ARG))?;
 
             self.folder.RegisterTaskDefinition(
                 &self.name,
@@ -236,8 +237,10 @@ pub fn refresh() -> Result<bool, Box<dyn std::error::Error>> {
             unsafe {
                 let action: IExecAction = task.Definition()?.Actions()?.get_Item(1)?.cast()?;
                 let mut path = BSTR::new();
+                let mut arguments = BSTR::new();
                 action.Path(&mut path)?;
-                if path != exe {
+                action.Arguments(&mut arguments)?;
+                if path != exe || arguments != BSTR::from(START_TRAY_ARG) {
                     scheduler.register(&exe)?;
                 }
             }

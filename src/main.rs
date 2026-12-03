@@ -26,10 +26,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const TITLE: &str = "Simple Aion Stabilizer";
+const START_TRAY_ARG: &str = "--tray";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let start_tray = args.iter().any(|a| a == "--tray" || a == "--minimized");
+    let start_tray = args.iter().any(|a| a == START_TRAY_ARG || a == "--minimized");
 
     #[cfg(windows)]
     let _instance;
@@ -60,7 +61,9 @@ fn main() {
             std::time::Duration::ZERO
         };
         let Some(instance) = sys::InstanceMutex::acquire(timeout) else {
-            sys::focus_existing_instance();
+            if !start_tray {
+                sys::focus_existing_instance();
+            }
             return;
         };
         _instance = instance;
