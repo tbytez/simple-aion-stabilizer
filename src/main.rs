@@ -181,3 +181,7 @@ mod native_minimum_regression_tests;
 #[cfg(test)]
 #[path = "../vendor/winit/src/platform_impl/windows/icon_pixels.rs"]
 mod native_icon_regression_tests;
+
+#[cfg(test)]
+#[path = "../vendor/eframe/src/native/cpu_present_recovery.rs"]
+mod native_gdi_recovery_regression_tests;

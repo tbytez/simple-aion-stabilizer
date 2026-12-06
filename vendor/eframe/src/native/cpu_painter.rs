@@ -1,5 +1,8 @@
 //! Unpublished CPU/GDI painter. Reuses the original eframe event/input loop.
 #![allow(clippy::unnecessary_wraps)] // Match the native painter interface.
+#[path = "cpu_present_recovery.rs"]
+mod present_recovery;
+
 use aion_cpu_renderer::{
     diagnostics::{self, Frame, Span},
     gdi::Presenter,
@@ -125,30 +128,32 @@ impl Painter {
                 };
                 window.pre_present_notify();
                 // SAFETY: winit owns the live window on this UI thread throughout the call.
-                if diagnostics::mode() == "direct" {
-                    unsafe {
-                        aion_cpu_renderer::gdi::present(
-                            handle.hwnd.get() as _,
-                            self.raster.size(),
-                            self.raster.pixels(),
-                        )
+                let direct = diagnostics::mode() == "direct";
+                let hwnd = handle.hwnd.get() as _;
+                let raster_size = self.raster.size();
+                let pixels = self.raster.pixels();
+                match present_recovery::present_or_recover(&mut self.presenter, |presenter| {
+                    if direct {
+                        unsafe { aion_cpu_renderer::gdi::present(hwnd, raster_size, pixels) }
+                            .map(|()| None)
+                    } else {
+                        unsafe { presenter.present(hwnd, raster_size, pixels) }.map(Some)
                     }
-                    .map_err(|e| e.to_string())?;
-                } else {
-                    let timing = unsafe {
-                        self.presenter.present(
-                            handle.hwnd.get() as _,
-                            self.raster.size(),
-                            self.raster.pixels(),
-                        )
+                }) {
+                    Ok(Some(timing)) => {
+                        frame.prepare_us = timing.prepare_us;
+                        frame.copy_us = timing.copy_us;
+                        frame.blit_us = timing.blit_us;
+                        frame.flush_us = timing.flush_us;
+                        frame.present_us = present_start.elapsed().as_micros() as u64;
                     }
-                    .map_err(|e| e.to_string())?;
-                    frame.prepare_us = timing.prepare_us;
-                    frame.copy_us = timing.copy_us;
-                    frame.blit_us = timing.blit_us;
-                    frame.flush_us = timing.flush_us;
+                    Ok(None) => {
+                        frame.present_us = present_start.elapsed().as_micros() as u64;
+                    }
+                    Err(error) => {
+                        log::warn!("Skipping frame after GDI presentation failure: {error}");
+                    }
                 }
-                frame.present_us = present_start.elapsed().as_micros() as u64;
             }
             if !captures.is_empty() {
                 let image = Arc::new(self.raster.image());
