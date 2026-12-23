@@ -81,7 +81,7 @@ impl DisconnectReport {
         let (finding, explanation, next_step) = match (engine_exit, internet_loss) {
             (Some(_), None) => (
                 "The stabilizer stopped",
-                "The engine exited unexpectedly shortly before you marked this disconnect.",
+                "The engine exited unexpectedly shortly before this disconnect.",
                 if status.running {
                     "The engine is running again. Try reconnecting in Aion."
                 } else {
@@ -90,7 +90,7 @@ impl DisconnectReport {
             ),
             (None, Some(_)) => (
                 "Windows reported no internet access",
-                "Windows reported no internet access around the time you marked this disconnect.",
+                "Windows reported no internet access around the time of this disconnect.",
                 "Check your connection before reconnecting in Aion.",
             ),
             (Some(_), Some(_)) => (

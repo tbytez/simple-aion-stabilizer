@@ -23,6 +23,14 @@ pub struct App {
     was_visible: bool,
 }
 
+/// Button styles, from the one thing to do to the way out of an error.
+#[derive(Clone, Copy)]
+enum Tone {
+    Primary,
+    Quiet,
+    Danger,
+}
+
 impl App {
     pub fn new(ctrl: Controller) -> Self {
         Self {
@@ -47,8 +55,8 @@ impl App {
     fn show(&mut self, ui: &mut egui::Ui) {
         self.capture_disconnect_signal();
         let pal = theme::palette(ui.ctx());
-        ui.painter().rect_filled(ui.max_rect(), 0, pal.bg);
-        ui.spacing_mut().item_spacing = vec2(12.0, 10.0);
+        draw::flat_rect(ui.painter(), ui.max_rect(), pal.bg);
+        ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
         // Reserve scrollbar space so it cannot intercept clicks on controls
         // underneath, especially on tiny high-DPI viewports.
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
@@ -71,16 +79,12 @@ impl App {
                 ui.set_width(ui.available_width().max(300.0));
                 egui::Frame::new().inner_margin(16).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
+                    let header = vec2(ui.available_width(), 24.0);
+                    let centered = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(header, centered, |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         let (logo, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                        draw::brand_mark(
-                            ui.painter(),
-                            logo,
-                            pal.accent_a,
-                            Color32::from_rgb(34, 211, 238),
-                            pal.text,
-                        );
+                        draw::brand_mark(ui.painter(), logo, pal.accent_a, pal.accent_b, pal.text);
                         ui.label(
                             RichText::new("AION STABILIZER")
                                 .size(12.5)
@@ -88,129 +92,42 @@ impl App {
                                 .extra_letter_spacing(1.5)
                                 .color(pal.text),
                         );
-                        ui.label(
-                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                                .size(11.0)
-                                .color(pal.dim),
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                        .size(12.0)
+                                        .color(pal.dim),
+                                )
+                                .halign(egui::Align::Min),
+                            );
+                        });
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     // Wider windows use the extra space, while narrow windows
                     // stack the cards. Text wraps at the actual available width.
                     if ui.available_width() >= 760.0 {
                         ui.columns(2, |cols| {
-                            self.hero(&mut cols[0]);
-                            self.settings(&mut cols[1]);
+                            let bottom = self.hero(&mut cols[0]);
+                            self.settings(&mut cols[1], Some(bottom));
                         });
                     } else {
                         self.hero(ui);
-                        ui.add_space(2.0);
-                        self.settings(ui);
+                        ui.add_space(4.0);
+                        self.settings(ui, None);
                     }
-                    let error = [
-                        (&self.status.error, &self.dismissed_error, true),
-                        (
-                            &self.status.autostart_error,
-                            &self.dismissed_autostart_error,
-                            false,
-                        ),
-                    ]
-                    .into_iter()
-                    .find_map(|(error, dismissed, engine_details)| {
-                        error
-                            .as_ref()
-                            .filter(|error| Some(*error) != dismissed.as_ref())
-                            .map(|error| (error.clone(), engine_details))
-                    });
-                    if let Some((error, engine_details)) = error {
-                        egui::Frame::new()
-                            .fill(pal.danger_bg)
-                            .inner_margin(12)
-                            .corner_radius(8)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.colored_label(pal.danger, &error);
-                                if engine_details {
-                                    ui.label(
-                                        "Engine details are saved in engine.log beside the app.",
-                                    );
-                                }
-                                if ui.button("Dismiss").clicked() {
-                                    if engine_details {
-                                        self.dismissed_error = Some(error);
-                                    } else {
-                                        self.dismissed_autostart_error = Some(error);
-                                    }
-                                }
-                            });
-                    }
-                    if let Some(update) = self.status.update.clone() {
-                        Self::hairline(ui);
-                        match update.state {
-                            UpdateState::Available => {
-                                ui.label(format!("Version {} is available.", update.version));
-                                if ui.button("Install update").clicked() {
-                                    self.ctrl.send(Cmd::ApplyUpdate);
-                                }
-                            }
-                            UpdateState::Downloading(p) => {
-                                ui.label(format!("Downloading update… {p}%"));
-                            }
-                            UpdateState::Verifying => {
-                                ui.label("Verifying update…");
-                            }
-                            UpdateState::Installing => {
-                                ui.label("Installing update. The app will restart.");
-                            }
-                            UpdateState::Failed(error) => {
-                                ui.colored_label(pal.danger, format!("Update failed: {error}"));
-                                if ui.button("Retry update").clicked() {
-                                    self.ctrl.send(Cmd::ApplyUpdate);
-                                }
-                            }
-                        }
-                    }
-                    // One-time offer on the first launch after a successful
-                    // update: put the parked previous exe back if this one
-                    // misbehaves. Dismissal deletes the parked copy.
-                    if self.status.rollback_offer {
-                        Self::hairline(ui);
-                        ui.label(format!("Updated to v{}.", env!("CARGO_PKG_VERSION")));
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Roll back").clicked() {
-                                self.ctrl.send(Cmd::Rollback);
-                            }
-                            if ui.small_button("Dismiss").clicked() {
-                                self.ctrl.send(Cmd::DismissRollback);
-                            }
-                        });
-                    }
-                    Self::hairline(ui);
-                    ui.add_space(2.0);
-                    ui.allocate_ui_with_layout(
-                        vec2(ui.available_width(), 0.0),
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
-                            let (icon, _) =
-                                ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-                            let label = ui
-                                .label(
-                                    RichText::new(
-                                        "Closing or minimizing keeps the app in the tray.",
-                                    )
-                                    .size(11.0)
+                    self.notices(ui);
+                    ui.add_space(4.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Closing or minimizing keeps the app in the tray.")
+                                    .size(11.5)
                                     .color(pal.dim),
-                                )
-                                .rect;
-                            draw::icon(
-                                ui.painter(),
-                                Icon::Tray,
-                                Self::vcenter(icon, label.center().y),
-                                pal.dim,
-                            );
-                        },
-                    );
+                            )
+                            .halign(egui::Align::Min),
+                        );
+                    });
                 });
                 // egui tracks keyboard focus independently of scrolling.
                 // Reveal a newly focused control, including controls reached
@@ -225,61 +142,322 @@ impl App {
             });
     }
 
-    fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    /// An engine error the user has not dismissed yet.
+    fn engine_error(&self) -> Option<&String> {
+        self.status
+            .error
+            .as_ref()
+            .filter(|error| Some(*error) != self.dismissed_error.as_ref())
+    }
+
+    /// Everything that asks for a decision: errors, updates and the
+    /// post-update rollback. Absent in normal use.
+    fn notices(&mut self, ui: &mut egui::Ui) {
         let pal = theme::palette(ui.ctx());
-        egui::Frame::new()
-            .fill(pal.card)
-            .stroke(egui::Stroke::new(1.0, pal.card_border))
-            .corner_radius(14)
-            .inner_margin(16)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                contents(ui);
+        let error = self
+            .engine_error()
+            .map(|error| (error.clone(), true))
+            .or_else(|| {
+                self.status
+                    .autostart_error
+                    .as_ref()
+                    .filter(|error| Some(*error) != self.dismissed_autostart_error.as_ref())
+                    .map(|error| (error.clone(), false))
             });
-    }
-
-    /// Hairline divider matching the card borders' 1pt rows.
-    fn hairline(ui: &mut egui::Ui) {
-        ui.add(egui::Separator::default().spacing(1.0));
-    }
-
-    /// Small tracked section label shared by both cards.
-    fn eyebrow(text: &str, pal: theme::Palette) -> RichText {
-        RichText::new(text)
-            .size(10.5)
-            .family(FontFamily::Name("sb".into()))
-            .extra_letter_spacing(1.6)
-            .color(pal.dim)
-    }
-
-    /// Status pill under the power button; optional leading icon.
-    /// Compact row: ui.horizontal would force a 32pt interact_size floor.
-    fn chip(ui: &mut egui::Ui, icon: Option<Icon>, text: &str, color: Color32) {
-        egui::Frame::new()
-            .fill(color.gamma_multiply(0.10))
-            .corner_radius(10)
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                // The frame's content ui inherits horizontal_wrapped's
-                // centered row layout: placing children in it directly puts
-                // every chip on the same centered band so their pills align.
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let icon_rect = icon
-                    .map(|_| ui.allocate_exact_size(vec2(11.0, 11.0), Sense::hover()).0);
-                let label = ui.label(RichText::new(text).size(11.0).color(color)).rect;
-                if let (Some(kind), Some(rect)) = (icon, icon_rect) {
-                    draw::icon(
-                        ui.painter(),
-                        kind,
-                        Self::vcenter(rect, label.center().y),
-                        color,
+        if let Some((error, engine_details)) = error {
+            Self::notice(ui, true, |ui| {
+                ui.label(Self::strong(&error, pal.danger));
+                if engine_details {
+                    ui.label(
+                        RichText::new("Engine details are saved in engine.log beside the app.")
+                            .size(12.0),
                     );
                 }
+                if Self::button(ui, "Dismiss", Tone::Danger).clicked() {
+                    if engine_details {
+                        self.dismissed_error = Some(error);
+                    } else {
+                        self.dismissed_autostart_error = Some(error);
+                    }
+                }
             });
+        }
+        if let Some(update) = self.status.update.clone() {
+            let failed = matches!(update.state, UpdateState::Failed(_));
+            Self::notice(ui, failed, |ui| match update.state {
+                UpdateState::Available => {
+                    let title = format!("Version {} is available.", update.version);
+                    if Self::ask(ui, &title, &[("Install update", Tone::Primary)]).is_some() {
+                        self.ctrl.send(Cmd::ApplyUpdate);
+                    }
+                }
+                UpdateState::Downloading(percent) => {
+                    let title = format!("Downloading update… {percent}%");
+                    ui.label(Self::strong(&title, pal.text));
+                    let (bar, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+                    let mut done = bar;
+                    done.set_width(bar.width() * f32::from(percent.min(100)) / 100.0);
+                    ui.painter().rect_filled(bar, 2, pal.off_a);
+                    ui.painter().rect_filled(done, 2, pal.accent_text);
+                }
+                UpdateState::Verifying => {
+                    ui.label(Self::strong("Verifying update…", pal.text));
+                }
+                UpdateState::Installing => {
+                    ui.label(Self::strong(
+                        "Installing update. The app will restart.",
+                        pal.text,
+                    ));
+                }
+                UpdateState::Failed(error) => {
+                    ui.label(Self::strong(&format!("Update failed: {error}"), pal.danger));
+                    if Self::button(ui, "Retry update", Tone::Primary).clicked() {
+                        self.ctrl.send(Cmd::ApplyUpdate);
+                    }
+                }
+            });
+        }
+        // One-time offer on the first launch after a successful update: put
+        // the parked previous exe back if this one misbehaves. Dismissal
+        // deletes the parked copy.
+        if self.status.rollback_offer {
+            Self::notice(ui, false, |ui| {
+                let title = concat!("Updated to v", env!("CARGO_PKG_VERSION"), ".");
+                match Self::ask(
+                    ui,
+                    title,
+                    &[("Roll back", Tone::Quiet), ("Dismiss", Tone::Quiet)],
+                ) {
+                    Some(0) => self.ctrl.send(Cmd::Rollback),
+                    Some(_) => self.ctrl.send(Cmd::DismissRollback),
+                    None => {}
+                }
+            });
+        }
     }
 
-    fn hero(&mut self, ui: &mut egui::Ui) {
-        Self::card(ui, |ui| {
+    fn card(ui: &mut egui::Ui, margin: egui::Margin, contents: impl FnOnce(&mut egui::Ui)) {
+        let pal = theme::palette(ui.ctx());
+        Self::panel(ui, pal.card, pal.card_border, margin, contents);
+    }
+
+    /// A card that asks for a decision; errors get the danger tint.
+    fn notice(ui: &mut egui::Ui, danger: bool, contents: impl FnOnce(&mut egui::Ui)) {
+        let pal = theme::palette(ui.ctx());
+        let (fill, border) = if danger {
+            (pal.danger_bg, draw::lerp(pal.bg, pal.danger, 0.35))
+        } else {
+            (pal.card, draw::lerp(pal.bg, pal.accent_a, 0.55))
+        };
+        ui.add_space(4.0);
+        Self::panel(ui, fill, border, egui::Margin::symmetric(16, 12), contents);
+    }
+
+    fn panel(
+        ui: &mut egui::Ui,
+        fill: Color32,
+        border: Color32,
+        margin: egui::Margin,
+        contents: impl FnOnce(&mut egui::Ui),
+    ) {
+        let background = [(); 3].map(|()| ui.painter().add(egui::Shape::Noop));
+        let rect = egui::Frame::new()
+            .stroke(Stroke::new(CARD_BORDER, Color32::TRANSPARENT))
+            .inner_margin(margin)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // The two-column layout justifies its children; cards do not.
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), contents);
+            })
+            .response
+            .rect;
+        if ui.is_rect_visible(rect) {
+            let border = Stroke::new(CARD_BORDER, border);
+            let inside = egui::StrokeKind::Inside;
+            let shape = egui::epaint::RectShape::new(rect, 16, fill, border, inside);
+            draw::panel(ui.painter(), background, shape);
+        }
+    }
+
+    /// Hairline in the card border color, `indent` points in from the left.
+    fn hairline(ui: &mut egui::Ui, indent: f32) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        draw::hairline(
+            ui.painter(),
+            egui::Rangef::new(rect.left() + indent, rect.right()),
+            rect.center().y,
+            theme::palette(ui.ctx()).card_border,
+        );
+    }
+
+    /// Medium-weight text for row titles and the first line of a notice.
+    fn strong(text: &str, color: Color32) -> RichText {
+        RichText::new(text)
+            .size(13.5)
+            .family(FontFamily::Name("md".into()))
+            .color(color)
+    }
+
+    /// A statement with its actions at the right edge of the same line, or
+    /// underneath when they do not fit. Returns the clicked action.
+    fn ask(ui: &mut egui::Ui, title: &str, actions: &[(&str, Tone)]) -> Option<usize> {
+        const GAP: f32 = 8.0;
+        let pal = theme::palette(ui.ctx());
+        let width = |text: &str, size| {
+            let font = FontId::new(size, FontFamily::Name("md".into()));
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), font, pal.text)
+                .size()
+                .x
+        };
+        let title_width = width(title, 13.5);
+        let padding = 2.0 * ui.spacing().button_padding.x;
+        let actions_width = actions
+            .iter()
+            .map(|(text, _)| width(text, 12.5) + padding + GAP)
+            .sum::<f32>();
+        let spare = ui.available_width() - title_width - actions_width - 1.0;
+        let mut clicked = None;
+        let mut buttons = |ui: &mut egui::Ui| {
+            for (i, &(text, tone)) in actions.iter().enumerate() {
+                if Self::button(ui, text, tone).clicked() {
+                    clicked = Some(i);
+                }
+            }
+        };
+        if spare < 0.0 {
+            ui.label(Self::strong(title, pal.text));
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            if spare >= 0.0 {
+                ui.label(Self::strong(title, pal.text));
+                ui.add_space(spare);
+            }
+            buttons(ui);
+        });
+        clicked
+    }
+
+    fn button(ui: &mut egui::Ui, text: &str, tone: Tone) -> egui::Response {
+        let pal = theme::palette(ui.ctx());
+        let (color, fill) = match tone {
+            Tone::Primary => (Color32::WHITE, Some(pal.accent_a)),
+            Tone::Quiet => (pal.accent_text, None),
+            Tone::Danger => (pal.danger, Some(pal.danger.gamma_multiply(0.12))),
+        };
+        let mut button = egui::Button::new(Self::strong(text, color).size(12.5));
+        if let Some(fill) = fill {
+            button = button
+                .fill(fill)
+                .stroke(Stroke::new(1.0, color.gamma_multiply(0.3)));
+        }
+        let response = ui.add(button);
+        if response.has_focus() {
+            Self::focus_ring(ui, response.rect.expand(3.0), 13);
+        }
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    fn focus_ring(ui: &egui::Ui, rect: egui::Rect, radius: u8) {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.5, theme::palette(ui.ctx()).accent_text),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    /// Status pills, centered under the ring. They share a line when they
+    /// fit and stack when they do not.
+    fn chips(ui: &mut egui::Ui, chips: &[(Option<Icon>, &str, Color32)]) {
+        const HEIGHT: f32 = 26.0;
+        const PAD: f32 = 11.0;
+        const ICON: f32 = 13.0;
+        const GAP: f32 = 6.0;
+        let pal = theme::palette(ui.ctx());
+        let laid_out: Vec<_> = chips
+            .iter()
+            .map(|&(icon, text, color)| {
+                let font = FontId::new(11.5, FontFamily::Name("md".into()));
+                let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+                let lead = if icon.is_some() { ICON + GAP } else { 0.0 };
+                (
+                    icon,
+                    color,
+                    lead,
+                    2.0 * PAD + lead + galley.size().x,
+                    galley,
+                )
+            })
+            .collect();
+        let total = laid_out.iter().map(|chip| chip.3 + GAP).sum::<f32>() - GAP;
+        let one_line = total <= ui.available_width();
+        let mut line = egui::Rect::NOTHING;
+        let mut x = 0.0;
+        for (i, (icon, color, lead, width, galley)) in laid_out.into_iter().enumerate() {
+            if i == 0 || !one_line {
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+                let label = if one_line {
+                    chips
+                        .iter()
+                        .map(|chip| chip.1)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    chips[i].1.to_owned()
+                };
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Label, true, label.as_str())
+                });
+                line = rect;
+                x = rect.center().x - if one_line { total } else { width } / 2.0;
+            }
+            let pill = egui::Rect::from_min_size(Pos2::new(x, line.top()), vec2(width, HEIGHT));
+            let painter = ui.painter();
+            painter.rect_filled(pill, 13, draw::lerp(pal.card, color, 0.12));
+            if let Some(icon) = icon {
+                draw::icon(
+                    painter,
+                    icon,
+                    egui::Rect::from_center_size(
+                        pill.left_center() + vec2(PAD + ICON / 2.0, 0.0),
+                        vec2(ICON, ICON),
+                    ),
+                    color,
+                );
+            }
+            painter.galley(
+                Pos2::new(
+                    pill.left() + PAD + lead,
+                    pill.center().y - galley.size().y / 2.0,
+                ),
+                galley,
+                color,
+            );
+            x += width + GAP;
+        }
+    }
+
+    /// Returns where the card ends while the disconnect report is closed.
+    fn hero(&mut self, ui: &mut egui::Ui) -> f32 {
+        /// Outer radius and band width of the power ring.
+        const RING: f32 = 56.0;
+        const BAND: f32 = 7.0;
+        const MARGIN: f32 = 16.0;
+
+        const BOTTOM: i8 = 4;
+
+        let margin = egui::Margin {
+            left: MARGIN as i8,
+            right: MARGIN as i8,
+            top: MARGIN as i8,
+            bottom: BOTTOM,
+        };
+        let mut bottom = 0.0;
+        Self::card(ui, margin, |ui| {
             let running = self.status.running;
             let busy = self.status.update.as_ref().is_some_and(|u| {
                 matches!(
@@ -288,8 +466,6 @@ impl App {
                 )
             });
             let pal = theme::palette(ui.ctx());
-            let on = Color32::from_rgb(16, 185, 129);
-            let end = draw::success(ui.ctx());
             let label = if running {
                 "Stop engine"
             } else {
@@ -298,120 +474,96 @@ impl App {
             let response = ui
                 .add_enabled_ui(!busy, |ui| {
                     let (rect, response) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 161.0), Sense::click());
+                        ui.allocate_exact_size(vec2(ui.available_width(), 184.0), Sense::click());
                     response.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
                     });
-                    let center = Pos2::new(rect.center().x, rect.top() + 64.0);
-                    let painter = ui.painter();
-                    let feather = draw::feather(ui.ctx());
-                    let radius = if response.is_pointer_button_down_on() {
-                        40.0
+                    let center = Pos2::new(rect.center().x, rect.top() + 63.0);
+                    // Disabled is drawn in gray, not faded: the power icon's
+                    // overlapping strokes would show through each other.
+                    let mut painter = ui.painter().clone();
+                    painter.set_opacity(1.0);
+                    let lit = response.hovered() || response.has_focus();
+                    let (low, high) = if busy {
+                        (pal.off_a, pal.off_a)
+                    } else if running {
+                        (pal.on_a, pal.on_b)
                     } else {
-                        42.0
+                        (pal.accent_a, pal.accent_b)
                     };
-                    // Static glow, painted in native-resolution vectors. No idle
-                    // pulse or CPU animation loop while the engine is running.
-                    if running {
-                        let boost = if response.hovered() { 1.35 } else { 1.0 };
-                        for i in 0..3 {
-                            painter.circle_stroke(
-                                center,
-                                49.0 + i as f32 * 5.0,
-                                Stroke::new(
-                                    7.0,
-                                    on.gamma_multiply((0.10 - i as f32 * 0.025) * boost),
-                                ),
-                            );
-                        }
-                    } else if response.hovered() {
-                        // Restrained hover highlight: a soft accent halo.
-                        for (r, alpha) in [
-                            (radius + 9.0, 0.10),
-                            (radius + 12.5, 0.05),
-                            (radius + 16.0, 0.025),
-                        ] {
-                            painter.circle_stroke(
-                                center,
-                                r,
-                                Stroke::new(4.0, pal.accent_a.gamma_multiply(alpha)),
-                            );
-                        }
+                    let outer = if response.is_pointer_button_down_on() {
+                        RING - 2.0
+                    } else {
+                        RING
+                    };
+                    // Static halo in native-resolution vectors, mixed with the
+                    // card color up front so the CPU only fills. No idle pulse
+                    // or animation loop.
+                    if !busy {
+                        let dark = ui.ctx().theme() == egui::Theme::Dark;
+                        let halo = match (running, lit) {
+                            (true, true) => 0.62,
+                            (true, false) => 0.48,
+                            (false, true) => 0.42,
+                            (false, false) => 0.22,
+                        };
+                        let halo = if dark { halo } else { halo * 0.7 };
+                        // Ends right at the card border above the ring.
+                        let (from, to) = (outer - 1.0, outer + 22.0);
+                        draw::glow(&painter, center, from, to, |height, light| {
+                            draw::lerp(pal.card, draw::lerp(low, high, height), halo * light)
+                        });
                     }
                     // Disc first: the ring's inner coverage fringe blends into
-                    // it, so the junction is smooth instead of a hard seam.
-                    painter.circle_filled(
+                    // it, and the opaque band hides the disc's own edge.
+                    draw::disc(
+                        &painter,
                         center,
-                        radius + feather * 0.5,
-                        if running {
-                            draw::lerp(on, pal.card, 0.88)
+                        outer - BAND * 0.5,
+                        if running && !busy {
+                            draw::lerp(pal.on_a, pal.card, 0.86)
                         } else {
-                            pal.card
+                            draw::lerp(pal.card, pal.bg, 0.45)
                         },
                     );
-                    draw::gradient_ring(
-                        painter,
-                        center,
-                        radius,
-                        radius + 6.0,
-                        if running { on } else { pal.accent_a },
-                        if running {
-                            end
-                        } else {
-                            Color32::from_rgb(34, 211, 238)
-                        },
-                    );
+                    draw::gradient_ring(&painter, center, outer - BAND, outer, low, high);
                     draw::icon(
-                        painter,
+                        &painter,
                         Icon::Power,
-                        egui::Rect::from_center_size(center, vec2(44.0, 44.0)),
-                        if running || response.hovered() {
-                            pal.text
+                        egui::Rect::from_center_size(center, vec2(50.0, 50.0)),
+                        if busy {
+                            pal.off_a
+                        } else if running {
+                            pal.on_b
                         } else {
-                            pal.dim
+                            pal.text
                         },
-                    );
-                    // Small tracked section label, painted like the status and
-                    // action labels below the ring.
-                    let mut job = egui::text::LayoutJob::default();
-                    job.append(
-                        "ENGINE",
-                        0.0,
-                        egui::TextFormat {
-                            font_id: FontId::new(10.5, FontFamily::Name("sb".into())),
-                            color: pal.dim,
-                            extra_letter_spacing: 1.6,
-                            ..Default::default()
-                        },
-                    );
-                    let galley = painter.layout_job(job);
-                    painter.galley(
-                        Pos2::new(
-                            rect.center().x - galley.size().x / 2.0,
-                            rect.top() + 7.0 - galley.size().y / 2.0,
-                        ),
-                        galley,
-                        pal.dim,
                     );
                     painter.text(
-                        Pos2::new(rect.center().x, rect.top() + 125.0),
+                        Pos2::new(rect.center().x, rect.top() + 144.0),
                         Align2::CENTER_CENTER,
-                        if running { "RUNNING" } else { "STOPPED" },
-                        FontId::new(19.0, FontFamily::Name("sb".into())),
-                        if running { end } else { pal.text },
+                        if running { "Running" } else { "Stopped" },
+                        FontId::new(23.0, FontFamily::Name("sb".into())),
+                        if running { pal.on_b } else { pal.text },
                     );
                     painter.text(
-                        Pos2::new(rect.center().x, rect.top() + 146.0),
+                        Pos2::new(rect.center().x, rect.top() + 168.0),
                         Align2::CENTER_CENTER,
                         label,
-                        FontId::proportional(12.5),
-                        pal.dim,
+                        FontId::new(13.0, FontFamily::Name("md".into())),
+                        if busy {
+                            pal.dim
+                        } else if response.hovered() {
+                            pal.text
+                        } else {
+                            pal.accent_text
+                        },
                     );
                     if response.has_focus() {
                         painter.circle_stroke(
                             center,
-                            radius + 10.5,
-                            Stroke::new(1.8, pal.accent_a),
+                            outer + 5.0,
+                            Stroke::new(1.8, pal.accent_text),
                         );
                     }
                     response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -424,39 +576,28 @@ impl App {
                     Cmd::Start { auto: false }
                 });
             }
-            ui.add_space(2.0);
-            ui.horizontal_wrapped(|ui| {
-                let game = if !self.status.watch {
-                    "Detection off"
-                } else if self.status.game_present {
-                    "Aion detected"
-                } else {
-                    "Waiting for Aion"
-                };
-                Self::chip(
-                    ui,
-                    Some(Icon::Game),
-                    game,
-                    if self.status.game_present {
-                        end
-                    } else {
-                        pal.dim
-                    },
-                );
-                Self::chip(
-                    ui,
-                    None,
-                    if self.status.auto_started && running {
-                        "AUTO"
-                    } else {
-                        "MANUAL"
-                    },
-                    pal.accent_a,
-                );
-            });
-            ui.add_space(2.0);
-            self.disconnect_report(ui);
+            ui.add_space(4.0);
+            let game = if !self.status.watch {
+                (Some(Icon::Game), "Detection off", pal.dim)
+            } else if self.status.game_present {
+                (Some(Icon::Game), "Aion detected", pal.on_b)
+            } else {
+                (Some(Icon::Game), "Waiting for Aion", pal.dim)
+            };
+            if self.engine_error().is_some() {
+                // The message itself can sit below the fold.
+                Self::chips(ui, &[game, (None, "Problem, see below", pal.danger)]);
+            } else if self.status.auto_started && running {
+                Self::chips(ui, &[game, (None, "Auto-started", pal.accent_text)]);
+            } else {
+                Self::chips(ui, &[game]);
+            }
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            Self::hairline(ui, 0.0);
+            bottom = self.disconnect_report(ui) + f32::from(BOTTOM) + CARD_BORDER;
         });
+        bottom
     }
 
     /// Auto-capture a disconnect report when observations fire while the
@@ -494,179 +635,162 @@ impl App {
             if self.disconnect_seen.is_none_or(|seen| at > seen) {
                 self.disconnect_seen = Some(at);
                 if game_recent {
-                    self.disconnect_report = Some(DisconnectReport::capture(
-                        at,
-                        &self.status,
-                        connectivity,
-                    ));
+                    self.disconnect_report =
+                        Some(DisconnectReport::capture(at, &self.status, connectivity));
                 }
             }
         }
     }
 
-    fn disconnect_report(&mut self, ui: &mut egui::Ui) {
+    /// Returns the bottom of the header row, above the collapsible body.
+    fn disconnect_report(&mut self, ui: &mut egui::Ui) -> f32 {
+        const TITLE: &str = "Why did I disconnect?";
         let pal = theme::palette(ui.ctx());
-        ui.collapsing(
-            RichText::new("Why did I disconnect?").size(12.0).color(pal.dim),
-            |ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
-                if let Some(report) = &self.disconnect_report {
-                    let marker = if report.has_warning {
-                        pal.danger
-                    } else {
-                        pal.dim
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(RichText::new("•").color(marker));
-                        ui.label(RichText::new(report.finding).strong());
-                    });
-                    ui.label(RichText::new(report.explanation).size(12.0).color(pal.dim));
-                    if let Some(detected_at) = &report.detected_at {
-                        ui.label(
-                            RichText::new(format!("Detected at {detected_at}"))
-                                .size(11.0)
-                                .color(pal.dim),
-                        );
-                    }
-                    for event in &report.events {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
-                            ui.label(
-                                RichText::new(&event.time)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(pal.dim),
-                            );
-                            ui.label(RichText::new(event.description).size(12.0));
-                        });
-                    }
-                    ui.label(RichText::new(report.next_step).size(12.0).color(pal.dim));
-                    if ui.link("Copy report").clicked() {
-                        ui.ctx().copy_text(report.copy_text());
-                    }
+        let small = |text: &str, color| RichText::new(text).size(12.0).color(color);
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            ui.make_persistent_id("disconnect report"),
+            false,
+        );
+        let report = self.disconnect_report.as_ref();
+
+        let (row, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+        let open = state.is_open();
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, TITLE)
+        });
+        let tint = if response.hovered() || open {
+            pal.text
+        } else {
+            pal.dim
+        };
+        let title = ui.painter().text(
+            row.left_center(),
+            Align2::LEFT_CENTER,
+            TITLE,
+            FontId::new(12.5, FontFamily::Name("md".into())),
+            tint,
+        );
+        if report.is_some_and(|report| report.has_warning) {
+            // Something was observed: worth noticing without opening it.
+            ui.painter()
+                .circle_filled(title.right_center() + vec2(10.0, 0.5), 3.5, pal.danger);
+        }
+        draw::icon(
+            ui.painter(),
+            Icon::Chevron(state.openness(ui.ctx())),
+            egui::Rect::from_center_size(row.right_center() - vec2(8.0, 0.0), vec2(16.0, 16.0)),
+            tint,
+        );
+        if response.has_focus() {
+            Self::focus_ring(ui, row.expand2(vec2(8.0, -4.0)), 8);
+        }
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            state.toggle(ui);
+        }
+
+        state.show_body_unindented(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.add_space(4.0);
+            if let Some(report) = report {
+                let finding = if report.has_warning {
+                    pal.danger
                 } else {
-                    ui.label(
-                        RichText::new(
-                            "When the app detects a disconnect it records what it observed here.",
-                        )
-                        .size(12.0)
-                        .color(pal.dim),
+                    pal.text
+                };
+                ui.label(Self::strong(report.finding, finding));
+                ui.label(small(report.explanation, pal.dim));
+                for event in &report.events {
+                    // Times and descriptions form two columns; long
+                    // descriptions wrap inside theirs.
+                    let line = egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 42,
+                            ..Default::default()
+                        })
+                        .show(ui, |ui| ui.label(small(event.description, pal.text)))
+                        .response
+                        .rect;
+                    ui.painter().text(
+                        line.left_top(),
+                        Align2::LEFT_TOP,
+                        &event.time,
+                        FontId::proportional(12.0),
+                        pal.dim,
                     );
                 }
-                ui.label(
-                    RichText::new("Start the engine before opening Aion, or enable auto-start. Game detection starts once the game opens. If login fails, stop the engine and retry — a running engine does not confirm connectivity.")
-                        .size(12.0)
-                        .color(pal.dim),
-                );
-            },
-        );
+                if let Some(detected_at) = &report.detected_at {
+                    ui.label(small(&format!("Detected at {detected_at}"), pal.dim));
+                }
+                ui.label(Self::strong(report.next_step, pal.text).size(12.5));
+                if Self::button(ui, "Copy report", Tone::Quiet).clicked() {
+                    ui.ctx().copy_text(report.copy_text());
+                }
+            } else {
+                ui.label(small(
+                    "When the app detects a disconnect it records what it observed here.",
+                    pal.dim,
+                ));
+            }
+            ui.label(small("Start the engine before opening Aion, or enable auto-start. Game detection starts once the game opens. If login fails, stop the engine and retry — a running engine does not confirm connectivity.", pal.dim));
+            ui.add_space(4.0);
+        });
+        row.bottom()
     }
 
-    /// Move a horizontally positioned rect so it centers on the finalized
-    /// text block, keeping its size. Allocation order cannot center rows
-    /// correctly when the text column's height is only known afterwards.
-    fn vcenter(rect: egui::Rect, center_y: f32) -> egui::Rect {
-        egui::Rect::from_center_size(Pos2::new(rect.center().x, center_y), rect.size())
-    }
-
-    fn setting(ui: &mut egui::Ui, icon: Icon, title: &str, subtitle: &str, value: &mut bool) -> bool {
+    fn setting(
+        ui: &mut egui::Ui,
+        icon: Icon,
+        title: &str,
+        subtitle: &str,
+        value: &mut bool,
+    ) -> bool {
         let pal = theme::palette(ui.ctx());
-        let row = ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), 0.0),
-            egui::Layout::left_to_right(egui::Align::Min),
-            |ui| {
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                ui.add_space(10.0);
-                let text_width = (ui.available_width() - 54.0).max(80.0);
-                let text = ui.allocate_ui_with_layout(
-                    vec2(text_width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        ui.set_min_width(text_width);
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.label(
-                            RichText::new(title)
-                                .size(13.0)
-                                .family(FontFamily::Name("md".into()))
-                                .color(pal.text),
-                        );
-                        if !subtitle.is_empty() {
-                            ui.label(RichText::new(subtitle).size(11.0).color(pal.dim));
-                        }
-                    },
-                );
-                let (switch_rect, _) = ui.allocate_exact_size(vec2(44.0, 32.0), Sense::hover());
-                (icon_rect, text.response.rect, switch_rect)
-            },
-        );
-        let (icon_rect, text_rect, switch_rect) = row.inner;
-        let mut response = ui.interact(
-            row.response.rect,
-            ui.make_persistent_id(title),
-            Sense::click(),
-        );
-        response.widget_info(|| {
+        let tint = value.then_some(pal.accent_text);
+        let mut row = Row::show(ui, icon, title, subtitle, tint, pal.text);
+        row.response.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *value, title)
         });
-        if response.clicked() {
+        if row.response.clicked() {
             *value = !*value;
-            response.mark_changed();
+            row.response.mark_changed();
         }
-        // Paint after interaction so the visuals can answer hover and focus.
-        // Icon and switch ride the center of the complete text block.
-        let painter = ui.painter();
-        let center = text_rect.center().y;
-        draw::icon(
-            painter,
-            icon,
-            Self::vcenter(icon_rect, center),
-            if response.hovered() { pal.text } else { pal.dim },
-        );
-        let track = egui::Rect::from_center_size(
-            Pos2::new(switch_rect.center().x, center),
-            vec2(36.0, 20.0),
-        );
+        let track = row.control;
         let track_col = if *value { pal.accent_a } else { pal.off_a };
+        let painter = ui.painter();
         painter.rect_filled(
             track,
             10,
-            if response.hovered() {
-                draw::lerp(track_col, pal.text, 0.08)
+            if row.response.hovered() {
+                draw::lerp(track_col, pal.text, 0.12)
             } else {
                 track_col
             },
         );
-        painter.circle_filled(
-            Pos2::new(
-                if *value {
-                    track.right() - 10.0
-                } else {
-                    track.left() + 10.0
-                },
-                track.center().y,
-            ),
-            7.0,
-            if *value { Color32::WHITE } else { pal.dim },
-        );
-        if response.has_focus() {
-            painter.rect_stroke(
-                response.rect.expand(2.0),
-                8,
-                Stroke::new(1.5, pal.accent_a),
-                egui::StrokeKind::Inside,
-            );
-        }
-        response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .changed()
+        let knob_x = if *value {
+            track.right() - 10.0
+        } else {
+            track.left() + 10.0
+        };
+        painter.circle_filled(Pos2::new(knob_x, track.center().y), 7.5, Color32::WHITE);
+        row.response.changed()
     }
 
-    fn settings(&mut self, ui: &mut egui::Ui) {
-        Self::card(ui, |ui| {
+    /// `bottom` is where the engine card beside this one ends. There is room
+    /// for taller rows then, and both cards finish on the same line.
+    fn settings(&mut self, ui: &mut egui::Ui, bottom: Option<f32>) {
+        let margin: i8 = if bottom.is_some() { 7 } else { 5 };
+        Self::card(ui, egui::Margin::symmetric(16, margin), |ui| {
+            if let Some(bottom) = bottom {
+                ui.spacing_mut().interact_size.y = 55.0;
+                ui.set_min_height(bottom - ui.min_rect().top() - f32::from(margin) - CARD_BORDER);
+            }
+            ui.spacing_mut().item_spacing.y = 0.0;
             let pal = theme::palette(ui.ctx());
-            ui.label(Self::eyebrow("SETTINGS", pal));
-            ui.add_space(2.0);
             let mut watch = self.status.watch;
             if Self::setting(
                 ui,
@@ -677,7 +801,7 @@ impl App {
             ) {
                 self.ctrl.send(Cmd::SetWatch(watch));
             }
-            Self::hairline(ui);
+            Self::hairline(ui, ROW_TEXT);
             let mut startup = self.status.startup_engine;
             if Self::setting(
                 ui,
@@ -688,7 +812,7 @@ impl App {
             ) {
                 self.ctrl.send(Cmd::SetStartupEngine(startup));
             }
-            Self::hairline(ui);
+            Self::hairline(ui, ROW_TEXT);
             let mut autostart = self.status.autostart;
             if Self::setting(
                 ui,
@@ -700,59 +824,146 @@ impl App {
                 self.dismissed_autostart_error = None;
                 self.ctrl.send(Cmd::SetAutostart(autostart));
             }
-            Self::hairline(ui);
+            Self::hairline(ui, ROW_TEXT);
             let mut auto_update = self.status.auto_update;
             if Self::setting(
                 ui,
-                Icon::Update,
+                Icon::Download,
                 "Auto-update",
                 "Install new versions automatically",
                 &mut auto_update,
             ) {
                 self.ctrl.send(Cmd::SetAutoUpdate(auto_update));
             }
-            Self::hairline(ui);
-            ui.add_space(2.0);
+            Self::hairline(ui, ROW_TEXT);
+            const CHECK: &str = "Check for updates";
+            let (icon, tint, status) = match self.status.check {
+                CheckState::Checking => (Icon::Update, None, "Checking for updates…"),
+                CheckState::UpToDate => (Icon::Check, Some(pal.on_b), "Latest version installed."),
+                CheckState::Failed => (
+                    Icon::Update,
+                    Some(pal.danger),
+                    "Update check failed. Try again.",
+                ),
+                CheckState::Idle => (Icon::Update, None, "Updates are checked on startup."),
+            };
             let checking = matches!(self.status.check, CheckState::Checking);
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), 0.0),
-                egui::Layout::left_to_right(egui::Align::Min),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
-                    let (kind, tint) = match self.status.check {
-                        CheckState::Checking => (Icon::Update, pal.dim),
-                        CheckState::UpToDate => (Icon::Check, draw::success(ui.ctx())),
-                        CheckState::Failed => (Icon::Update, pal.danger),
-                        CheckState::Idle => (Icon::Update, pal.dim),
-                    };
-                    let (rect, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-                    let label = ui
-                        .label(
-                            RichText::new(match self.status.check {
-                                CheckState::Checking => "Checking for updates…",
-                                CheckState::UpToDate => "Latest version installed.",
-                                CheckState::Failed => "Update check failed. Try again.",
-                                CheckState::Idle => "Updates are checked on startup.",
-                            })
-                            .size(11.0)
-                            .color(pal.dim),
-                        )
-                        .rect;
-                    draw::icon(ui.painter(), kind, Self::vcenter(rect, label.center().y), tint);
-                },
-            );
-            let button = egui::Button::new(
-                RichText::new("Check for updates")
-                    .size(12.0)
-                    .color(pal.accent_a),
-            )
-            .fill(pal.accent_a.gamma_multiply(0.12))
-            .stroke(Stroke::new(1.0, pal.accent_a.gamma_multiply(0.25)))
-            .corner_radius(12);
-            if ui.add_enabled(!checking, button).clicked() {
+            let clicked = ui
+                .add_enabled_ui(!checking, |ui| {
+                    // Disabled, but its status line is what one waits for.
+                    ui.set_opacity(1.0);
+                    let title = if checking { pal.dim } else { pal.accent_text };
+                    let row = Row::show(ui, icon, CHECK, status, tint, title);
+                    row.response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), CHECK)
+                    });
+                    row.response.clicked()
+                })
+                .inner;
+            if clicked {
                 self.ctrl.send(Cmd::CheckUpdate);
             }
         });
+    }
+}
+
+const CARD_BORDER: f32 = 1.0;
+/// Icon tile size and where a row's text column starts.
+const ROW_TILE: f32 = 32.0;
+const ROW_TEXT: f32 = ROW_TILE + 10.0;
+
+/// One line of the settings card: icon tile, title and subtitle, and a
+/// control column. The whole row is the click target.
+struct Row {
+    response: egui::Response,
+    /// Switch-sized slot at the right edge, centered on the text block.
+    control: egui::Rect,
+}
+
+impl Row {
+    /// `tint` colors the tile of a row that is on; `None` keeps it neutral.
+    fn show(
+        ui: &mut egui::Ui,
+        icon: Icon,
+        title: &str,
+        subtitle: &str,
+        tint: Option<Color32>,
+        title_color: Color32,
+    ) -> Self {
+        const CONTROL: egui::Vec2 = vec2(36.0, 20.0);
+        const CONTROL_GAP: f32 = 8.0;
+        let pal = theme::palette(ui.ctx());
+        let padding = ((ui.spacing().interact_size.y - ROW_TILE) / 2.0).max(9.0);
+        let background = ui.painter().add(egui::Shape::Noop);
+        let row = egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(0, padding as i8))
+            .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 0.0),
+                    egui::Layout::left_to_right(egui::Align::Min),
+                    |ui| {
+                        // Exact columns: any stray spacing here makes each
+                        // row wider than the one above it.
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let (tile, _) =
+                            ui.allocate_exact_size(vec2(ROW_TILE, ROW_TILE), Sense::hover());
+                        ui.add_space(ROW_TEXT - ROW_TILE);
+                        let text_width = (ui.available_width() - CONTROL_GAP - CONTROL.x).max(80.0);
+                        let text = ui.allocate_ui_with_layout(
+                            vec2(text_width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_width(text_width);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(App::strong(title, title_color));
+                                ui.label(RichText::new(subtitle).size(11.5).color(pal.dim));
+                            },
+                        );
+                        ui.add_space(CONTROL_GAP);
+                        let (control, _) = ui.allocate_exact_size(CONTROL, Sense::hover());
+                        // Allocation order cannot center on a text column
+                        // whose height is only known afterwards.
+                        let y = text.response.rect.center().y;
+                        let center = |rect: egui::Rect| {
+                            egui::Rect::from_center_size(Pos2::new(rect.center().x, y), rect.size())
+                        };
+                        (center(tile), center(control))
+                    },
+                )
+                .inner
+            });
+        let (tile, control) = row.inner;
+        let response = ui
+            .interact(
+                row.response.rect,
+                ui.make_persistent_id(title),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let area = response.rect.expand2(vec2(9.0, -2.0));
+        if response.hovered() {
+            ui.painter().set(
+                background,
+                egui::Shape::rect_filled(area, 11, draw::lerp(pal.card, pal.text, 0.05)),
+            );
+        }
+        if response.has_focus() {
+            App::focus_ring(ui, area, 11);
+        }
+        let color = tint.unwrap_or(pal.dim);
+        ui.painter()
+            .rect_filled(tile, 9, draw::lerp(pal.card, color, 0.13));
+        draw::icon(
+            ui.painter(),
+            icon,
+            egui::Rect::from_center_size(tile.center(), vec2(18.0, 18.0)),
+            if response.hovered() && tint.is_none() {
+                pal.text
+            } else {
+                color
+            },
+        );
+        Self { response, control }
     }
 }
 
@@ -1449,6 +1660,93 @@ mod tests {
         assert!(matches!(h.commands.try_recv(), Ok(Cmd::DismissRollback)));
     }
 
+    /// Every row uses the same exact columns. Rows used to grow a little
+    /// wider than the one above, so the switches drifted to the right and
+    /// the settings card ended wider than the engine card.
+    #[test]
+    fn switches_share_one_column_inside_the_margin() {
+        let mut h = Harness::new();
+        for &scale in SCALES {
+            for width in [300.0, 360.0, 420.0, 792.0, 1600.0] {
+                h.frame(vec2(width, 900.0), scale, vec![]);
+                let edges: Vec<f32> = h
+                    .draws
+                    .iter()
+                    .filter(|(bounds, kind)| {
+                        *kind == DrawKind::Fill
+                            && (bounds.width() - 36.0).abs() <= 2.0
+                            && (bounds.height() - 20.0).abs() <= 2.0
+                    })
+                    .map(|(bounds, _)| bounds.right())
+                    .collect();
+                assert_eq!(edges.len(), 4, "one switch per setting at {width}");
+                for edge in &edges {
+                    assert!(
+                        (edge - edges[0]).abs() <= 1.0 && *edge <= width - 31.0,
+                        "switch column drifts at {width}, scale {scale}: {edges:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Stacked cards share both edges; side by side they share both heights.
+    #[test]
+    fn cards_line_up_in_both_layouts() {
+        let mut h = Harness::new();
+        for &scale in SCALES {
+            for (width, stacked) in [(360.0, true), (420.0, true), (900.0, false), (1600.0, false)]
+            {
+                h.app.status.watch = true;
+                h.frame(vec2(width, 900.0), scale, vec![]);
+                let mut cards: Vec<Rect> = h
+                    .draws
+                    .iter()
+                    .filter(|(bounds, kind)| {
+                        *kind == DrawKind::Fill
+                            && bounds.height() > 200.0
+                            && bounds.width() < width - 20.0
+                    })
+                    .map(|(bounds, _)| *bounds)
+                    .collect();
+                // Both rounded ends of a card are painted from its full rect.
+                cards.dedup();
+                assert_eq!(cards.len(), 2, "two cards at {width}: {cards:?}");
+                let pairs = if stacked {
+                    [
+                        (cards[0].left(), cards[1].left()),
+                        (cards[0].right(), cards[1].right()),
+                    ]
+                } else {
+                    [
+                        (cards[0].top(), cards[1].top()),
+                        (cards[0].bottom(), cards[1].bottom()),
+                    ]
+                };
+                for (a, b) in pairs {
+                    assert!((a - b).abs() <= 1.0, "{width}@{scale}: {cards:?}");
+                }
+            }
+        }
+    }
+
+    /// The smallest window the app allows shows everything in normal use.
+    #[test]
+    fn minimum_window_needs_no_scrolling() {
+        let mut h = Harness::new();
+        for running in [false, true] {
+            h.app.status.watch = true;
+            h.app.status.running = running;
+            h.app.status.game_present = running;
+            h.app.status.auto_started = running;
+            h.frame(vec2(360.0, 700.0), 1.0, vec![]);
+            let footer = h
+                .rect_of("Closing or minimizing keeps the app in the tray.")
+                .expect("footer must be visible in the minimum window");
+            assert!(footer.bottom() <= 700.0 - 16.0, "{footer:?}");
+        }
+    }
+
     /// Default window: the whole footer line and the update button are
     /// reachable without scrolling in every ordinary state - including
     /// the post-update rollback offer - keeping the designed 16pt bottom
@@ -1474,7 +1772,7 @@ mod tests {
                             h.app.status.game_present = running;
                             h.app.status.check = check;
                             h.app.status.rollback_offer = rollback;
-                            h.frame(vec2(420.0, 830.0), scale, vec![]);
+                            h.frame(vec2(420.0, 760.0), scale, vec![]);
                             let footer = h
                                 .rect_of(FOOTER)
                                 .unwrap_or_else(|| panic!("footer must be visible without scrolling (theme {theme:?}, scale {scale}, running {running}, rollback {rollback}, check state {check_idx})"));
@@ -1486,7 +1784,7 @@ mod tests {
                                 "footer below update button: {footer:?} {button:?}"
                             );
                             assert!(
-                                footer.bottom() <= 830.0 - 16.0,
+                                footer.bottom() <= 760.0 - 16.0,
                                 "footer keeps the 16pt bottom margin: {footer:?}"
                             );
                         }
