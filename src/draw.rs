@@ -2,7 +2,10 @@
 //! the header brand mark and a small icon set. Icons share a 24-unit grid,
 //! one stroke weight and rounded ends, matching the approved visual language.
 
-use egui::{vec2, Color32, Mesh, Pos2, Rect, Shape, Stroke};
+use egui::emath::GuiRounding as _;
+use egui::epaint::RectShape;
+use egui::layers::ShapeIdx;
+use egui::{vec2, Color32, Mesh, Pos2, Rect, Shape, Stroke, Vec2};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 /// Uniform icon stroke weight, in units of the shared 24x24 icon grid.
@@ -21,20 +24,11 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// Green used for "running" and success affordances, per theme.
-pub fn success(ctx: &egui::Context) -> Color32 {
-    if ctx.theme() == egui::Theme::Light {
-        Color32::from_rgb(4, 120, 87)
-    } else {
-        Color32::from_rgb(52, 211, 153)
-    }
-}
-
 /// egui antialiases every built-in shape with a one-physical-pixel alpha
 /// fringe (`TessellationOptions::feathering_size_in_pixels`); raw meshes get
 /// no such treatment, so the ring emits the same fringe itself. Returns the
 /// fringe width in points for the current frame.
-pub fn feather(ctx: &egui::Context) -> f32 {
+fn feather(ctx: &egui::Context) -> f32 {
     let px = ctx.tessellation_options(|o| {
         if o.feathering {
             o.feathering_size_in_pixels
@@ -108,7 +102,170 @@ pub fn gradient_ring(
     b: Color32,
 ) {
     let feather = feather(painter.ctx());
-    painter.add(Shape::mesh(ring_mesh(center, inner_r, outer_r, feather, a, b)));
+    let mut mesh = ring_mesh(center, inner_r, outer_r, feather, a, b);
+    flatten_core(&mut mesh);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Give every segment of the ring's opaque band one color. Neighbors differ
+/// by a few levels out of 255 at most, and the CPU rasterizer fills flat
+/// opaque triangles many times faster than interpolated ones.
+fn flatten_core(mesh: &mut Mesh) {
+    for quad in 0..mesh.indices.len() / 18 {
+        let core = 18 * quad + 6..18 * quad + 12;
+        let (from, to) = (4 * quad, 4 * (quad + 1));
+        let color = lerp(
+            mesh.vertices[from + 1].color,
+            mesh.vertices[to + 1].color,
+            0.5,
+        );
+        let first = mesh.vertices.len() as u32;
+        for corner in [from + 1, from + 2, to + 1, to + 2] {
+            mesh.colored_vertex(mesh.vertices[corner].pos, color);
+        }
+        let flat = [0, 1, 2, 1, 3, 2].map(|i| first + i);
+        mesh.indices[core].copy_from_slice(&flat);
+    }
+}
+
+/// Soft light around `inner_r`, fading to nothing at `outer_r`, painted as
+/// opaque rings of flat color. The CPU rasterizer fills those many times
+/// faster than a translucent gradient, and the steps are too small to see.
+/// `color(height, light)` is the finished color including the background:
+/// `height` runs from 0.0 at the bottom to 1.0 at the top like the ring
+/// gradient, and `light` falls from 1.0 at `inner_r` to 0.0 at `outer_r`.
+pub fn glow(
+    painter: &egui::Painter,
+    center: Pos2,
+    inner_r: f32,
+    outer_r: f32,
+    color: impl Fn(f32, f32) -> Color32,
+) {
+    /// Color steps between neighboring rings, out of 255.
+    const STEP: f32 = 2.0;
+    /// Thinnest ring in points; never below one physical pixel. Where the
+    /// light is steep, thinner rings cost more than they show.
+    const THINNEST: f32 = 0.7;
+    const SEGMENTS: usize = 48;
+
+    let contrast = [0.0, 1.0]
+        .into_iter()
+        .flat_map(|height| {
+            let (lit, unlit) = (color(height, 1.0), color(height, 0.0));
+            (0..3).map(move |i| lit[i].abs_diff(unlit[i]))
+        })
+        .max()
+        .unwrap_or(0);
+    let step = STEP / f32::from(contrast).max(STEP);
+    let span = outer_r - inner_r;
+    let thinnest = THINNEST.max(1.0 / painter.ctx().pixels_per_point()) / span;
+    let light = |d: f32| (1.0 - d) * (1.0 - d);
+
+    let mut mesh = Mesh::default();
+    let mut from = 0.0;
+    // The last step would round to the background color.
+    while light(from) > 1.01 * step {
+        // The next ring starts where the light has dropped by one step.
+        let to = (1.0 - (light(from) - step).max(0.0).sqrt())
+            .max(from + thinnest)
+            .min(1.0);
+        for i in 0..SEGMENTS {
+            let angle = |i: usize| i as f32 / SEGMENTS as f32 * TAU - FRAC_PI_2;
+            let (a, b) = (Vec2::angled(angle(i)), Vec2::angled(angle(i + 1)));
+            let height = 0.5 - 0.25 * (a.y + b.y);
+            let color = color(height, light(0.5 * (from + to)));
+            let first = mesh.vertices.len() as u32;
+            for (dir, d) in [(a, from), (a, to), (b, from), (b, to)] {
+                mesh.colored_vertex(center + dir * (inner_r + span * d), color);
+            }
+            mesh.add_triangle(first, first + 1, first + 2);
+            mesh.add_triangle(first + 1, first + 3, first + 2);
+        }
+        from = to;
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Flat disc without its own antialiasing, for use under a ring that covers
+/// the edge. Triangulated in a zigzag: a fan would send dozens of slivers
+/// through every pixel row.
+pub fn disc(painter: &egui::Painter, center: Pos2, radius: f32, color: Color32) {
+    let n = ring_segments(radius) as u32;
+    let mut mesh = Mesh::default();
+    for i in 0..n {
+        let angle = i as f32 / n as f32 * TAU - FRAC_PI_2;
+        mesh.colored_vertex(center + radius * Vec2::angled(angle), color);
+    }
+    let (mut right, mut left) = (0, n - 1);
+    while right + 1 < left {
+        mesh.add_triangle(right, right + 1, left);
+        right += 1;
+        if right + 1 < left {
+            mesh.add_triangle(right, left - 1, left);
+            left -= 1;
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Opaque rect whose edges lie on whole physical pixels, so it needs none of
+/// the antialiased edge strips that make egui's own rects slower.
+pub fn flat_rect(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let mut mesh = Mesh::default();
+    mesh.add_colored_rect(rect, color);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Crisp horizontal line at least one physical pixel thick.
+pub fn hairline(painter: &egui::Painter, x: egui::Rangef, y: f32, color: Color32) {
+    let scale = painter.ctx().pixels_per_point();
+    let thickness = scale.round().max(1.0) / scale;
+    let top = (y - 0.5 * thickness).round_to_pixels(scale);
+    let rect = Rect::from_x_y_ranges(x, top..=top + thickness);
+    flat_rect(painter, rect.round_to_pixels(scale), color);
+}
+
+/// Paint a large rounded rect with opaque colors into three reserved `slots`.
+///
+/// egui fills it with a fan of slivers that all cross every pixel row, plus
+/// six antialiased strips per row for the border. Only the rounded ends need
+/// that. Where the sides are straight they lie on whole pixels, so nested
+/// flat rects give the same picture for a fraction of the CPU time.
+pub fn panel(painter: &egui::Painter, slots: [ShapeIdx; 3], shape: RectShape) {
+    let scale = painter.ctx().pixels_per_point();
+    let rect = shape.rect.round_to_pixels(scale);
+    let radius = shape.corner_radius;
+    let end = f32::from(radius.nw.max(radius.ne).max(radius.sw).max(radius.se)) + 2.0;
+    let top = (rect.top() + end).round_to_pixels(scale);
+    let bottom = (rect.bottom() - end).round_to_pixels(scale);
+    if bottom <= top {
+        painter.set(slots[0], shape);
+        return;
+    }
+
+    // Whole border pixels, then the one pixel it covers partly.
+    let border = shape.stroke.width * scale;
+    let whole = (border + 0.001).floor();
+    let partly = border - whole;
+    let mut mesh = Mesh::default();
+    let mut middle = Rect::from_x_y_ranges(rect.x_range(), top..=bottom);
+    mesh.add_colored_rect(middle, shape.stroke.color);
+    middle = middle.shrink2(vec2(whole / scale, 0.0));
+    if partly > 0.01 {
+        mesh.add_colored_rect(middle, lerp(shape.fill, shape.stroke.color, partly));
+        middle = middle.shrink2(vec2(1.0 / scale, 0.0));
+    }
+    mesh.add_colored_rect(middle, shape.fill);
+    painter.set(slots[1], Shape::mesh(mesh));
+
+    let clip = painter.clip_rect();
+    for (slot, y) in [
+        (slots[0], egui::Rangef::new(clip.top(), top)),
+        (slots[2], egui::Rangef::new(bottom, clip.bottom())),
+    ] {
+        let part = Rect::from_x_y_ranges(clip.x_range(), y);
+        painter.with_clip_rect(part).set(slot, shape.clone());
+    }
 }
 
 /// The icon set: shared 24-unit grid, one stroke weight, rounded ends.
@@ -119,7 +276,9 @@ pub enum Icon {
     Window,
     Check,
     Update,
-    Tray,
+    Download,
+    /// Disclosure arrow: 0.0 points down (closed), 1.0 points up (open).
+    Chevron(f32),
 }
 
 /// Paint an icon centered in `rect`.
@@ -129,7 +288,10 @@ pub fn icon(painter: &egui::Painter, kind: Icon, rect: Rect, color: Color32) {
         Icon::Power => {
             // M12 3v9  M7 5.8a8 8 0 1 0 10 0
             g.open(&[g.pt(12.0, 3.0), g.pt(12.0, 12.0)]);
-            g.open(&g.arc(12.0, 12.0, 8.0, -128.93, -411.07));
+            let ring = g.arc(12.0, 12.0, 8.0, -128.93, -411.07);
+            g.stroke(&ring, false);
+            g.dot(ring[0]);
+            g.dot(ring[ring.len() - 1]);
         }
         Icon::Game => {
             // Gamepad outline; curves are sampled from the source beziers.
@@ -175,25 +337,14 @@ pub fn icon(painter: &egui::Painter, kind: Icon, rect: Rect, color: Color32) {
             g.open(&bot);
             g.open(&[g.pt(21.0, 21.0), g.pt(21.0, 16.0), g.pt(16.0, 16.0)]);
         }
-        Icon::Tray => {
-            let body = [
-                g.pt(4.0, 14.0),
-                g.pt(6.0, 6.0),
-                g.pt(18.0, 6.0),
-                g.pt(20.0, 14.0),
-                g.pt(20.0, 19.0),
-                g.pt(4.0, 19.0),
-            ];
-            g.closed(&body, &body);
-            let notch = [
-                g.pt(4.0, 14.0),
-                g.pt(8.0, 14.0),
-                g.pt(10.0, 17.0),
-                g.pt(14.0, 17.0),
-                g.pt(16.0, 14.0),
-                g.pt(20.0, 14.0),
-            ];
-            g.open(&notch);
+        Icon::Download => {
+            g.open(&[g.pt(12.0, 4.0), g.pt(12.0, 15.0)]);
+            g.open(&[g.pt(7.0, 10.0), g.pt(12.0, 15.0), g.pt(17.0, 10.0)]);
+            g.open(&[g.pt(5.0, 20.0), g.pt(19.0, 20.0)]);
+        }
+        Icon::Chevron(open) => {
+            let (ends, tip) = (9.0 + 6.0 * open, 15.0 - 6.0 * open);
+            g.open(&[g.pt(6.0, ends), g.pt(12.0, tip), g.pt(18.0, ends)]);
         }
     }
 }
@@ -209,7 +360,14 @@ pub fn brand_mark(
     glyph: Color32,
 ) {
     let unit = rect.width().min(rect.height()) / 32.0;
-    gradient_ring(painter, rect.center(), 10.7 * unit, 13.3 * unit, ring_a, ring_b);
+    gradient_ring(
+        painter,
+        rect.center(),
+        10.7 * unit,
+        13.3 * unit,
+        ring_a,
+        ring_b,
+    );
     let g = Glyph {
         painter,
         origin: rect.center() - vec2(16.0, 16.0) * unit,
@@ -245,8 +403,22 @@ impl<'p> Glyph<'p> {
 
     /// Round cap / join: a dot of stroke radius centered on the path.
     fn dot(&self, p: Pos2) {
-        self.painter
-            .circle_filled(p, self.stroke.width * 0.5, self.stroke.color);
+        const SIDES: usize = 16;
+        let radius = self.stroke.width * 0.5;
+        if self.unit < 1.5 {
+            self.painter.circle_filled(p, radius, self.stroke.color);
+            return;
+        }
+        // egui draws small circles from a pre-rasterized disc, cheap but a
+        // little wider than the stroke. That bulge shows on a large icon.
+        let points = (0..SIDES)
+            .map(|i| p + radius * Vec2::angled(i as f32 / SIDES as f32 * TAU))
+            .collect();
+        self.painter.add(Shape::convex_polygon(
+            points,
+            self.stroke.color,
+            Stroke::NONE,
+        ));
     }
 
     fn stroke(&self, pts: &[Pos2], closed: bool) {
@@ -281,12 +453,8 @@ impl<'p> Glyph<'p> {
 
     fn rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32) {
         let rect = Rect::from_min_size(self.pt(x, y), vec2(w, h) * self.unit);
-        self.painter.rect_stroke(
-            rect,
-            r * self.unit,
-            self.stroke,
-            egui::StrokeKind::Middle,
-        );
+        self.painter
+            .rect_stroke(rect, r * self.unit, self.stroke, egui::StrokeKind::Middle);
     }
 
     /// Arc points from `a0` to `a1` degrees in screen space (y down, 0deg =
@@ -316,7 +484,10 @@ impl<'p> Glyph<'p> {
         pts.extend((1..=n).map(|i| {
             let t = i as f32 / n as f32;
             let u = 1.0 - t;
-            (from * (u * u * u) + c1 * (3.0 * u * u * t) + c2 * (3.0 * u * t * t) + end * (t * t * t))
+            (from * (u * u * u)
+                + c1 * (3.0 * u * u * t)
+                + c2 * (3.0 * u * t * t)
+                + end * (t * t * t))
                 .to_pos2()
         }));
     }

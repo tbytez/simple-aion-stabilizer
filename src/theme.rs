@@ -10,7 +10,14 @@ pub struct Palette {
     pub card_border: Color32,
     pub text: Color32,
     pub dim: Color32,
+    /// Brand gradient: indigo at the bottom of the ring, cyan at the top.
     pub accent_a: Color32,
+    pub accent_b: Color32,
+    /// Accent for text and small icons, readable on `card`.
+    pub accent_text: Color32,
+    /// Running gradient, same direction as the brand one.
+    pub on_a: Color32,
+    pub on_b: Color32,
     pub off_a: Color32,
     pub danger: Color32,
     pub danger_bg: Color32,
@@ -25,7 +32,11 @@ impl Palette {
             text: Color32::from_rgb(242, 244, 249),
             dim: Color32::from_rgb(138, 147, 166),
             accent_a: Color32::from_rgb(99, 102, 241),
-            off_a: Color32::from_rgb(71, 85, 105),
+            accent_b: Color32::from_rgb(34, 211, 238),
+            accent_text: Color32::from_rgb(157, 164, 255),
+            on_a: Color32::from_rgb(16, 185, 129),
+            on_b: Color32::from_rgb(52, 211, 153),
+            off_a: Color32::from_rgb(78, 90, 114),
             danger: Color32::from_rgb(248, 113, 113),
             danger_bg: Color32::from_rgb(60, 24, 30),
         }
@@ -39,8 +50,12 @@ impl Palette {
             text: Color32::from_rgb(23, 27, 38),
             dim: Color32::from_rgb(95, 104, 120),
             accent_a: Color32::from_rgb(79, 70, 229),
-            off_a: Color32::from_rgb(148, 163, 184),
-            danger: Color32::from_rgb(220, 38, 38),
+            accent_b: Color32::from_rgb(34, 211, 238),
+            accent_text: Color32::from_rgb(67, 56, 202),
+            on_a: Color32::from_rgb(16, 185, 129),
+            on_b: Color32::from_rgb(4, 120, 87),
+            off_a: Color32::from_rgb(136, 148, 170),
+            danger: Color32::from_rgb(185, 28, 28),
             danger_bg: Color32::from_rgb(254, 226, 226),
         }
     }
@@ -98,9 +113,17 @@ pub fn apply(ctx: &egui::Context) {
         v.window_fill = pal.card;
         v.extreme_bg_color = pal.bg;
         v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
-        v.widgets.inactive.corner_radius = CornerRadius::same(8);
-        v.widgets.hovered.corner_radius = CornerRadius::same(8);
-        v.widgets.active.corner_radius = CornerRadius::same(8);
+        // Secondary buttons: a quiet accent tint that firms up on contact.
+        for (widget, tint) in [
+            (&mut v.widgets.inactive, 0.12),
+            (&mut v.widgets.hovered, 0.22),
+            (&mut v.widgets.active, 0.30),
+        ] {
+            widget.corner_radius = CornerRadius::same(10);
+            widget.weak_bg_fill = pal.accent_a.gamma_multiply(tint);
+            widget.bg_stroke = Stroke::new(1.0, pal.accent_a.gamma_multiply(tint * 2.0));
+            widget.expansion = 0.0;
+        }
         let mut style = (*ctx.style_of(theme)).clone();
         style.visuals = v;
         // Readable logical sizes; egui rasterizes these at each monitor's
@@ -118,6 +141,7 @@ pub fn apply(ctx: &egui::Context) {
             .text_styles
             .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
         style.spacing.interact_size = egui::vec2(40.0, 32.0);
+        style.spacing.button_padding = egui::vec2(14.0, 6.0);
         ctx.set_style_of(theme, style);
     }
     ctx.set_theme(egui::ThemePreference::System);
